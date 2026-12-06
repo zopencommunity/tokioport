@@ -1,5 +1,5 @@
 # bump: tokio-version /TOKIO_VERSION="(.*)"/ https://github.com/tokio-rs/tokio.git|*
-TOKIO_VERSION="1.54.1"
+TOKIO_VERSION="2.7.1"
 
 #
 # --- tokio: z/OS-patched Rust crate source port (LOP cross-compile verified) ---
