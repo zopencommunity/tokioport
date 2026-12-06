@@ -55,6 +55,7 @@ export ZOPEN_COMP="skip"
 
 zopen_init() {
   # Stage patched dependency crates for the LoP verification build
+  > rust-zos-vendor.txt
 
   _d="${RUSTLIBC_HOME:-}/share/rust-zos/libc"
   [ -d "$_d" ] || _d="/home/haritha/code/rust-zos-patches/libczos/libc-0.2.186"
