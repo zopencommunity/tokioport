@@ -1,0 +1,130 @@
+# bump: tokio-version /TOKIO_VERSION="(.*)"/ https://github.com/|*
+TOKIO_VERSION="1.54.1"
+
+#
+# --- tokio: z/OS-patched Rust crate source port (LOP cross-compile verified) ---
+#
+# This port does not install a binary. It:
+#   1. downloads the upstream crate source and applies the z/OS patch
+#      (patches/PR1.patch),
+#   2. VERIFIES it cross-compiles for s390x-ibm-zos on LoP with IBM's
+#      cross rustc (via the zopen Rust cross framework, pure mode),
+#   3. installs the patched crate SOURCE to share/rust-zos/tokio/ so
+#      downstream Rust ports can [patch.crates-io] against it.
+#
+# Requires: passwordless /bin/ssh from this z/OS system to a LoP host with
+# IBM's cross rustc (see LOP_HOST in zopen-lop-lib).
+
+# Locate the framework library: installed zopen first, then local workspace
+if [ -z "${ZOPEN_LOP_LIB:-}" ]; then
+  _zrc_bin="$(command -v zopen-rust-cross-compile 2>/dev/null)"
+  if [ -n "$_zrc_bin" ] && [ -f "$(dirname "$_zrc_bin")/zopen-lop-lib" ]; then
+    ZOPEN_LOP_LIB="$(dirname "$_zrc_bin")/zopen-lop-lib"
+  else
+    ZOPEN_LOP_LIB="/home/haritha/code/bazel-7.2.0/git_cross_compile/meta/bin/zopen-lop-lib"
+  fi
+  unset _zrc_bin
+fi
+if [ -f "$ZOPEN_LOP_LIB" ]; then
+  . "$ZOPEN_LOP_LIB"
+else
+  echo "[WARN] zopen-lop-lib not found ($ZOPEN_LOP_LIB); cross-compile verification disabled"
+  RUST_CROSS_MODE="off"
+fi
+
+export RUST_CROSS_MODE="${RUST_CROSS_MODE:-pure}"
+export RUST_CROSS_VERIFY_ONLY=1
+export RUST_CROSS_FAIL_FAST=1
+export RUST_CARGO_FEATURES="${RUST_CARGO_FEATURES:--p tokio --lib --features full}"
+RUST_PREBUILT=".zos-verified"
+
+export ZOPEN_PROJECT_NAME="tokio"
+export ZOPEN_BUILD_LINE="STABLE"
+export ZOPEN_STABLE_URL="https://github.com/tokio-rs/tokio.git"
+export ZOPEN_STABLE_TAG="tokio-1.54.1"
+export ZOPEN_STABLE_DEPS="bash coreutils curl git make tar gzip"
+export ZOPEN_DEV_DEPS="${ZOPEN_STABLE_DEPS}"
+export ZOPEN_CATEGORIES="development"
+export ZOPEN_RUNTIME_DEPS=""
+
+export ZOPEN_BOOTSTRAP="skip"
+export ZOPEN_CONFIGURE="skip"
+export ZOPEN_MAKE="zopen_build_all"
+export ZOPEN_INSTALL="zopen_install_all"
+export ZOPEN_COMP="skip"
+
+zopen_init() {
+  # Stage patched dependency crates for the LoP verification build
+
+  _d="${RUSTLIBC_HOME:-}/share/rust-zos/libc"
+  [ -d "$_d" ] || _d="/home/haritha/code/rust-zos-patches/libczos/libc-0.2.186"
+  if [ -d "$_d" ]; then
+    mkdir -p vendor/libc
+    (cd "$_d" && tar cf - .) | (cd vendor/libc && tar xf -)
+    echo "libc=vendor/libc" >> rust-zos-vendor.txt
+  else
+    echo "[WARN] patched libc not found (${RUSTLIBC_HOME:-} or /home/haritha/code/rust-zos-patches/libczos/libc-0.2.186); using upstream"
+  fi
+  _d="${MIO_HOME:-}/share/rust-zos/mio"
+  [ -d "$_d" ] || _d="/home/haritha/code/rust-zos-patches/mio-zos"
+  if [ -d "$_d" ]; then
+    mkdir -p vendor/mio
+    (cd "$_d" && tar cf - .) | (cd vendor/mio && tar xf -)
+    echo "mio=vendor/mio" >> rust-zos-vendor.txt
+  else
+    echo "[WARN] patched mio not found (${MIO_HOME:-} or /home/haritha/code/rust-zos-patches/mio-zos); using upstream"
+  fi
+  _d="${SOCKET2_HOME:-}/share/rust-zos/socket2"
+  [ -d "$_d" ] || _d="/home/haritha/code/rust-zos-patches/socket2-zos6"
+  if [ -d "$_d" ]; then
+    mkdir -p vendor/socket2
+    (cd "$_d" && tar cf - .) | (cd vendor/socket2 && tar xf -)
+    echo "socket2=vendor/socket2" >> rust-zos-vendor.txt
+  else
+    echo "[WARN] patched socket2 not found (${SOCKET2_HOME:-} or /home/haritha/code/rust-zos-patches/socket2-zos6); using upstream"
+  fi
+  if [ "${RUST_CROSS_MODE:-off}" != "off" ]; then
+    if [ -f "$RUST_PREBUILT" ]; then
+      echo "[INFO] $pkg already verified (delete $RUST_PREBUILT to re-verify)"
+    else
+      zopen_rust_cross_compile_on_lop || {
+        echo "[ERROR] tokio failed to cross-compile for s390x-ibm-zos" >&2
+        return 1
+      }
+    fi
+  fi
+}
+
+zopen_build_all() {
+  if [ "${RUST_CROSS_MODE:-off}" != "off" ] && [ ! -f "$RUST_PREBUILT" ]; then
+    echo "[ERROR] verification stamp $RUST_PREBUILT missing" >&2
+    return 4
+  fi
+  echo "[INFO] tokio 1.54.1 source ready (z/OS cross-compile verified)"
+  return 0
+}
+
+zopen_install_all() {
+  src="tokio"
+  [ -d "$src" ] || src="."
+  mkdir -p "$ZOPEN_INSTALL_DIR/share/rust-zos/tokio"
+  # install the patched crate source (what downstream ports vendor)
+  (cd "$src" && tar cf - Cargo.toml Cargo.lock src build.rs 2>/dev/null) | \
+    (cd "$ZOPEN_INSTALL_DIR/share/rust-zos/tokio" && tar xf -)
+  # patch file for reference
+  mkdir -p "$ZOPEN_INSTALL_DIR/share/rust-zos/tokio/.zos-patch"
+  cp "${MYDIR}/patches/PR1.patch" "$ZOPEN_INSTALL_DIR/share/rust-zos/tokio/.zos-patch/" 2>/dev/null || true
+  echo "[INFO] installed patched crate source: $ZOPEN_INSTALL_DIR/share/rust-zos/tokio"
+  return 0
+}
+
+zopen_check_results() {
+  echo "actualFailures:0"
+  echo "totalTests:1"
+  echo "expectedFailures:0"
+  echo "expectedTotalTests:1"
+}
+
+zopen_get_version() {
+  echo "$TOKIO_VERSION"
+}

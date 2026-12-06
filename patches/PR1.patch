@@ -1,0 +1,122 @@
+diff --git a/tokio/src/fs/read_dir.rs b/tokio/src/fs/read_dir.rs
+index 4f98c0c..0f30a8c 100644
+--- a/tokio/src/fs/read_dir.rs
++++ b/tokio/src/fs/read_dir.rs
+@@ -63,6 +63,47 @@ pub async fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
+ #[must_use = "streams do nothing unless polled"]
+ pub struct ReadDir(State);
+ 
++// z/OS std::fs::ReadDir/DirEntry hold a raw DIR*/dirent* pointer and are not
++// marked Send; tokio only moves them between threads via the blocking pool
++// where access is serialized.
++#[cfg(target_os = "zos")]
++unsafe impl Send for ReadDir {}
++
++// z/OS std::fs::DirEntry is not Send (holds a raw pointer); wrap it for the
++// blocking-pool moves below. Access remains serialized by asyncify.
++#[cfg(target_os = "zos")]
++struct ZosDirEntry(std::sync::Arc<std::fs::DirEntry>);
++#[cfg(target_os = "zos")]
++unsafe impl Send for ZosDirEntry {}
++#[cfg(target_os = "zos")]
++impl ZosDirEntry {
++    fn metadata(&self) -> io::Result<Metadata> {
++        self.0.metadata()
++    }
++    fn file_type(&self) -> io::Result<FileType> {
++        self.0.file_type()
++    }
++}
++
++#[cfg(target_os = "zos")]
++struct ZosStdReadDir(std::fs::ReadDir);
++#[cfg(target_os = "zos")]
++unsafe impl Send for ZosStdReadDir {}
++#[cfg(target_os = "zos")]
++impl ZosStdReadDir {
++    fn next_chunk(&mut self, buf: &mut VecDeque<io::Result<DirEntry>>) -> bool {
++        ReadDir::next_chunk(buf, &mut self.0)
++    }
++    fn into_inner(self) -> std::fs::ReadDir {
++        self.0
++    }
++}
++
++// tokio DirEntry wraps std::fs::DirEntry (not Send on z/OS); entries are only
++// accessed from the task that owns them.
++#[cfg(target_os = "zos")]
++unsafe impl Send for DirEntry {}
++
+ #[derive(Debug)]
+ enum State {
+     Idle(Option<(VecDeque<io::Result<DirEntry>>, std::fs::ReadDir, bool)>),
+@@ -111,10 +152,20 @@ impl ReadDir {
+                     }
+ 
+                     let (mut buf, mut std, _) = data.take().unwrap();
++                    #[cfg(target_os = "zos")]
++                    let mut std = ZosStdReadDir(std);
+ 
+                     self.0 = State::Pending(spawn_blocking(move || {
+-                        let remain = ReadDir::next_chunk(&mut buf, &mut std);
+-                        (buf, std, remain)
++                        #[cfg(target_os = "zos")]
++                        {
++                            let remain = std.next_chunk(&mut buf);
++                            (buf, std.into_inner(), remain)
++                        }
++                        #[cfg(not(target_os = "zos"))]
++                        {
++                            let remain = ReadDir::next_chunk(&mut buf, &mut std);
++                            (buf, std, remain)
++                        }
+                     }));
+                 }
+                 State::Pending(ref mut rx) => {
+@@ -297,6 +348,9 @@ impl DirEntry {
+     /// # }
+     /// ```
+     pub async fn metadata(&self) -> io::Result<Metadata> {
++        #[cfg(target_os = "zos")]
++        let std = ZosDirEntry(self.std.clone());
++        #[cfg(not(target_os = "zos"))]
+         let std = self.std.clone();
+         asyncify(move || std.metadata()).await
+     }
+@@ -345,6 +399,9 @@ impl DirEntry {
+             return Ok(file_type);
+         }
+ 
++        #[cfg(target_os = "zos")]
++        let std = ZosDirEntry(self.std.clone());
++        #[cfg(not(target_os = "zos"))]
+         let std = self.std.clone();
+         asyncify(move || std.file_type()).await
+     }
+diff --git a/tokio/src/net/unix/ucred.rs b/tokio/src/net/unix/ucred.rs
+index 8e2f28f..1c649ef 100644
+--- a/tokio/src/net/unix/ucred.rs
++++ b/tokio/src/net/unix/ucred.rs
+@@ -67,6 +67,22 @@ pub(crate) use self::impl_solaris::get_peer_cred;
+ #[cfg(target_os = "aix")]
+ pub(crate) use self::impl_aix::get_peer_cred;
+ 
++#[cfg(target_os = "zos")]
++pub(crate) use self::impl_zos::get_peer_cred;
++
++/// z/OS has no SO_PEERCRED equivalent.
++mod impl_zos {
++    use crate::net::unix::UnixStream;
++    use std::io;
++
++    pub(crate) fn get_peer_cred(_sock: &UnixStream) -> io::Result<super::UCred> {
++        Err(io::Error::new(
++            io::ErrorKind::Unsupported,
++            "peer credentials not available on z/OS",
++        ))
++    }
++}
++
+ #[cfg(any(
+     target_os = "espidf",
+     target_os = "fuchsia",
