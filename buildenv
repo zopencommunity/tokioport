@@ -1,4 +1,4 @@
-# bump: tokio-version /TOKIO_VERSION="(.*)"/ https://github.com/|*
+# bump: tokio-version /TOKIO_VERSION="(.*)"/ https://github.com/tokio-rs/tokio.git|*
 TOKIO_VERSION="1.54.1"
 
 #
