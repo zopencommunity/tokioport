@@ -17,22 +17,43 @@ TOKIO_VERSION="1.54.1"
 
 # Locate the framework library: installed zopen first, then local workspace
 
-# --- LoP cross-compilation configuration (REQUIRED; no framework defaults) ---
-# Every deployment supplies its own LoP host and cross toolchain paths.
-# For reference, a working setup uses IBM cross rustc targeting s390x-ibm-zos.
+# --- LoP cross-compilation configuration ---
+# NO HARDCODED PATHS: machine-specific values come from the environment or
+# a gitignored lop-env.local next to this file (LOP_HOST, LOP_RUSTC,
+# LOP_CARGO, LOP_LLVM_BIN, and smoke-test helpers SSHBIN/PYBIN/B64BIN/
+# GTAR/ZOS_CLANG/ZOS_CLANGXX/ZOSLIB_HOME/LOP_SUPPORT_DIR).
+
+# Port directory resolved at SOURCE time (BASH_SOURCE is unreliable inside check functions)
+_PORT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Site-local overrides (gitignored; never commit)
+[ -f "${_PORT_DIR}/lop-env.local" ] && . "${_PORT_DIR}/lop-env.local"
+
 export LOP_HOST="${LOP_HOST:-}"
 export LOP_RUSTC="${LOP_RUSTC:-}"
-export LOP_CARGO="${LOP_CARGO:-}"        # optional: cargo falls back on LoP
+export LOP_CARGO="${LOP_CARGO:-}"
+export LOP_LLVM_BIN="${LOP_LLVM_BIN:-}"
 
 if [ -z "${ZOPEN_LOP_LIB:-}" ]; then
   _zrc_bin="$(command -v zopen-rust-cross-compile 2>/dev/null)"
   if [ -n "$_zrc_bin" ] && [ -f "$(dirname "$_zrc_bin")/zopen-lop-lib" ]; then
     ZOPEN_LOP_LIB="$(dirname "$_zrc_bin")/zopen-lop-lib"
-  else
-    ZOPEN_LOP_LIB="/home/haritha/code/bazel-7.2.0/git_cross_compile/meta/bin/zopen-lop-lib"
   fi
   unset _zrc_bin
 fi
+
+# A patched-crate source: env override, else the zopen-installed copy.
+zos_crate_src() { # $1 = zopen package name, $2 = crate name, $3 = env var
+  _zcs_d=""
+  eval "_zcs_d=\"\${$3:-}\""
+  d="$_zcs_d"
+  if [ -n "$d" ] && [ -d "$d" ]; then
+    echo "$d"; return 0
+  fi
+  d="$(ls -dt "${ZOPEN_PKGS_ROOT:-${ZOPEN_ROOT:-/usr/local/zopen}}/usr/local/zopen/$1"/*/share/rust-zos/$2 2>/dev/null | head -1)"
+  [ -n "$d" ] && [ -d "$d" ] && { echo "$d"; return 0; }
+  return 1
+}
 if [ -f "$ZOPEN_LOP_LIB" ]; then
   . "$ZOPEN_LOP_LIB"
 else
@@ -58,40 +79,25 @@ export ZOPEN_RUNTIME_DEPS=""
 export ZOPEN_BOOTSTRAP="skip"
 export ZOPEN_CONFIGURE="skip"
 export ZOPEN_MAKE="zopen_build_all"
+export ZOPEN_CHECK="zopen_check"
 export ZOPEN_INSTALL="zopen_install_all"
 export ZOPEN_COMP="skip"
 
 zopen_init() {
   # Stage patched dependency crates for the LoP verification build
+  # (sources: env override or zopen-installed share/rust-zos/<crate>)
   > rust-zos-vendor.txt
-
-  _d="${RUSTLIBC_HOME:-}/share/rust-zos/libc"
-  [ -d "$_d" ] || _d="/home/haritha/code/rust-zos-patches/libczos/libc-0.2.186"
-  if [ -d "$_d" ]; then
-    mkdir -p vendor/libc
-    (cd "$_d" && tar cf - .) | (cd vendor/libc && tar xf -)
-    echo "libc=vendor/libc" >> rust-zos-vendor.txt
-  else
-    echo "[WARN] patched libc not found (${RUSTLIBC_HOME:-} or /home/haritha/code/rust-zos-patches/libczos/libc-0.2.186); using upstream"
-  fi
-  _d="${MIO_HOME:-}/share/rust-zos/mio"
-  [ -d "$_d" ] || _d="/home/haritha/code/rust-zos-patches/mio-zos"
-  if [ -d "$_d" ]; then
-    mkdir -p vendor/mio
-    (cd "$_d" && tar cf - .) | (cd vendor/mio && tar xf -)
-    echo "mio=vendor/mio" >> rust-zos-vendor.txt
-  else
-    echo "[WARN] patched mio not found (${MIO_HOME:-} or /home/haritha/code/rust-zos-patches/mio-zos); using upstream"
-  fi
-  _d="${SOCKET2_HOME:-}/share/rust-zos/socket2"
-  [ -d "$_d" ] || _d="/home/haritha/code/rust-zos-patches/socket2-zos6"
-  if [ -d "$_d" ]; then
-    mkdir -p vendor/socket2
-    (cd "$_d" && tar cf - .) | (cd vendor/socket2 && tar xf -)
-    echo "socket2=vendor/socket2" >> rust-zos-vendor.txt
-  else
-    echo "[WARN] patched socket2 not found (${SOCKET2_HOME:-} or /home/haritha/code/rust-zos-patches/socket2-zos6); using upstream"
-  fi
+  _zi_spec=""; _zi_name=""; _zi_src=""
+  for _zi_spec in "rustlibc:libc:RUSTLIBC_HOME" "mio:mio:MIO_HOME" "socket2:socket2:SOCKET2_HOME"; do
+    name="${_zi_spec#*:}"; name="${name%%:*}"
+    src="$(zos_crate_src "${_zi_spec%%:*}" "$name" "${_zi_spec##*:}")" || {
+      echo "[WARN] patched $name not found (set ${_zi_spec##*:} or install the $name zopen port); using upstream"
+      continue
+    }
+    mkdir -p "vendor/$name"
+    (cd "$src" && tar cf - --exclude=.git --exclude=target .) | (cd "vendor/$name" && tar xf -)
+    echo "$name=vendor/$name" >> rust-zos-vendor.txt
+  done
   if [ "${RUST_CROSS_MODE:-off}" != "off" ]; then
     if [ -f "$RUST_PREBUILT" ]; then
       echo "[INFO] $pkg already verified (delete $RUST_PREBUILT to re-verify)"
@@ -125,6 +131,28 @@ zopen_install_all() {
   cp "${MYDIR}/patches/PR1.patch" "$ZOPEN_INSTALL_DIR/share/rust-zos/tokio/.zos-patch/" 2>/dev/null || true
   echo "[INFO] installed patched crate source: $ZOPEN_INSTALL_DIR/share/rust-zos/tokio"
   return 0
+}
+
+zopen_check() {
+  # RUNTIME validation: build + link + run the tcp_probe smoke test on z/OS.
+  # Falls back to compile-only reporting if the LoP host is unreachable
+  # (RUST_SMOKE=0 disables the runtime test).
+  _smoke="$_PORT_DIR/patches/smoke_test.sh"
+  if [ "${RUST_SMOKE:-1}" = "1" ] && [ -n "${LOP_HOST:-}" ] && [ -x "$_smoke" ]; then
+    if "$_smoke"; then
+      zopen_check_results
+      return 0
+    else
+      echo "[ERROR] tokio runtime smoke test FAILED (see log above)" >&2
+      echo "actualFailures:1"
+      echo "totalTests:1"
+      echo "expectedFailures:0"
+      echo "expectedTotalTests:1"
+      return 1
+    fi
+  fi
+  echo "[WARN] runtime smoke test skipped (LOP_HOST unset or RUST_SMOKE=0); compile-only"
+  zopen_check_results
 }
 
 zopen_check_results() {

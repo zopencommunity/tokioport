@@ -1,0 +1,19 @@
+# Runtime smoke test for the tokio z/OS port.
+# Vendored patched crates (libc/mio/socket2/tokio) are supplied by the
+# buildenv at build time via [patch.crates-io] below (paths are on LoP).
+[package]
+name = "tcp_probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "=1.54.1", features = ["full"] }
+
+[patch.crates-io]
+libc = { path = "vendor/libc" }
+mio = { path = "vendor/mio" }
+socket2 = { path = "vendor/socket2" }
+tokio = { path = "vendor/tokio" }
+
+[profile.release]
+lto = false

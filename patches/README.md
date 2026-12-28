@@ -20,3 +20,28 @@ cross rustc (Rust LOP->z/OS flow):
 Verified: cargo build for target s390x-ibm-zos with IBM cross rustc
 (GSA rustcross v186, 260610) - see the port buildenv (pure-mode
 cross-compile verification via the zopen Rust cross framework).
+
+## smoke_test.sh — RUNTIME validation (added after the poll-constants fix)
+
+Builds `test/tcp_probe` on LoP (cross rustc), collects GOFF objects, links
+on z/OS, and RUNS it. Validates 5 stages: tokio basic runtime (spawn/mpsc/
+timer/waker), std TCP, std UDP, tokio::net TCP echo, 8-way concurrent
+tokio clients. Prints `SMOKE_TOTAL=1 ok` on pass. Invoked by buildenv's
+`zopen_check` (set `RUST_SMOKE=0` to skip; falls back to compile-only if
+LoP is unreachable).
+
+### Fixes this test guards against (all found at runtime, Dec 2026)
+
+1. **libc z/OS poll() constants were wrong** — vendored libc carried
+   generic-UNIX values (POLLIN=1/POLLOUT=2/...) but real z/OS LE values
+   are POLLIN=0x3, POLLPRI=0x10, POLLOUT=0x4, POLLRDNORM=0x1,
+   POLLWRNORM=0x4, POLLRDBAND=0x2, POLLWRBAND=0x8, POLLERR=0x20,
+   POLLHUP=0x40, POLLNVAL=0x80. Symptom: `TcpStream::connect` hung forever
+   (poll asked for POLLRDBAND instead of POLLOUT).
+2. **mio pipe waker**: z/OS was missing from `pipe::new_raw` cfg lists →
+   `fd != -1` panic at runtime init. Fixed in the vendored mio.
+3. **mio new_socket**: z/OS was missing from the O_NONBLOCK fcntl
+   fallback list → blocking sockets. Fixed in the vendored mio.
+
+The patched vendored crates in `rust-zos-patches` (libc/mio/socket2) carry
+these fixes; the smoke test proves them at runtime on every build.

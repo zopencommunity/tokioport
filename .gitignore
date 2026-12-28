@@ -14,3 +14,11 @@ tokio*/
 getrandom*/
 zeroize*/
 utils*/
+lop-env.local
+vendor/
+rust-zos-vendor.txt
+.zos-verified
+hyper/
+tokio/
+*.zos.pax.Z
+rust_transfer_manifest.txt
