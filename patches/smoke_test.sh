@@ -37,10 +37,10 @@ LOP_RUSTC="${LOP_RUSTC:?set LOP_RUSTC or source lop-env.local}"
 LOP_CARGO="${LOP_CARGO:?set LOP_CARGO or source lop-env.local}"
 LOP_LLVM_AR="${LOP_LLVM_AR:-${LOP_LLVM_BIN:-}/llvm-ar}"
 LOP_LLC="${LOP_LLC:-${LOP_LLVM_BIN:-}/llc}"
-LOP_WORK="tokio-smoke"
+LOP_WORK="tokio-smoke-$$"
 CC="${ZOS_CLANG:?set ZOS_CLANG or source lop-env.local}"
 CLANGXX="${ZOS_CLANGXX:?set ZOS_CLANGXX or source lop-env.local}"
-ZOSLIB_HOME="${ZOSLIB_HOME:-$(ls -dt "${ZOPEN_PKGS_ROOT:-${ZOPEN_ROOT:-/usr/local/zopen}}/usr/local/zopen/zoslib"/zoslib-*/lib 2>/dev/null | head -1 | xargs -r dirname)}"
+ZOSLIB_HOME="${ZOSLIB_HOME:-$(ls -dt "${ZOPEN_PKGINSTALL:-${ZOPEN_PKGS_ROOT:-/usr/local/zopen}/usr/local/zopen}/zoslib"/zoslib-*/lib 2>/dev/null | head -1 | xargs -r dirname)}"
 LS_SUPPORT="${LOP_SUPPORT_DIR:?set LOP_SUPPORT_DIR (lop-support shims) or source lop-env.local}"
 LOCAL_WORK="${TMPDIR:-/tmp}/tokio-smoke-$$"
 
@@ -58,11 +58,16 @@ rm -rf "$LOCAL_WORK"; mkdir -p "$LOCAL_WORK/vendor"
 cp -r "$PORT_DIR/test/tcp_probe" "$LOCAL_WORK/probe"
 # vendored patched crates (tokio from this port's own clone; libc/mio/socket2
 # from env override or the zopen-installed share/rust-zos copies)
-zos_crate() { # $1=zopen pkg, $2=crate name, $3=env var
-  local d; eval "d=\"\${$3:-}\""
-  [ -n "$d" ] && [ -d "$d" ] && { echo "$d"; return 0; }
-  d="$(ls -dt "${ZOPEN_PKGS_ROOT:-${ZOPEN_ROOT:-/usr/local/zopen}}/usr/local/zopen/$1"/*/share/rust-zos/$2 2>/dev/null | head -1)"
-  [ -n "$d" ] && [ -d "$d" ] && echo "$d"
+zos_crate() { # $1=zopen pkg, $2=crate, $3=env var; accepts prefix or crate dir
+  _zc_d=""
+  eval "_zc_d="\${$3:-}""
+  if [ -n "$_zc_d" ]; then
+    [ -f "$_zc_d/Cargo.toml" ] && { echo "$_zc_d"; return 0; }
+    [ -f "$_zc_d/share/rust-zos/$2/Cargo.toml" ] && { echo "$_zc_d/share/rust-zos/$2"; return 0; }
+  fi
+  _zc_root="${ZOPEN_PKGINSTALL:-${ZOPEN_PKGS_ROOT:-/usr/local/zopen}/usr/local/zopen}"
+  _zc_d="$(ls -dt "${_zc_root}/$1"/*/share/rust-zos/$2 2>/dev/null | head -1)"
+  [ -n "$_zc_d" ] && [ -f "$_zc_d/Cargo.toml" ] && echo "$_zc_d"
 }
 for pair in "rustlibc:libc:RUSTLIBC_HOME" "mio:mio:MIO_HOME" "socket2:socket2:SOCKET2_HOME"; do
   name="$(echo "${pair%%:*}" | sed 's/^rustlibc$/libc/')"
@@ -92,7 +97,7 @@ with tarfile.open(out, 'w:gz') as t:
     t.add(os.path.join(root, 'vendor'), arcname='vendor')
 print(out)
 EOF
-$B64BIN "$LOCAL_WORK/smoke-src.tgz" | $SSH_PIPE "$LOP_HOST" "base64 -d > /tmp/tokio-smoke.tgz && rm -rf ~/$LOP_WORK && mkdir -p ~/$LOP_WORK && tar xzf /tmp/tokio-smoke.tgz -C ~/$LOP_WORK" || fail "push to LoP failed"
+$B64BIN "$LOCAL_WORK/smoke-src.tgz" | $SSH_PIPE "$LOP_HOST" "rm -rf ~/$LOP_WORK && mkdir -p ~/$LOP_WORK && base64 -d > ~/$LOP_WORK/src.tgz && tar xzf ~/$LOP_WORK/src.tgz -C ~/$LOP_WORK" || fail "push to LoP failed"
 
 echo "[smoke] stage 3: cross-build on LoP (final link failure on LoP is expected)"
 $SSH "$LOP_HOST" "cd ~/$LOP_WORK && mv -f vendor probe/vendor 2>/dev/null; cd ~/$LOP_WORK/probe && export RUSTC=$LOP_RUSTC && $LOP_CARGO build --release --target s390x-ibm-zos 2>&1 | tail -3" || true
@@ -152,7 +157,7 @@ void *__rust_alloc_zeroed(unsigned long size, unsigned long align) {
 }
 void *__rust_realloc(void *ptr, unsigned long s, unsigned long a, unsigned long n) {
     void *p = __rust_alloc(n, a);
-    if (p) { memcpy(p, ptr, n); free(ptr); }
+    if (p) { memcpy(p, ptr, s < n ? s : n); free(ptr); }
     return p;
 }
 EOC

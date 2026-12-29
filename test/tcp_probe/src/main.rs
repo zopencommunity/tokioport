@@ -18,10 +18,12 @@ fn stage1_std_tcp() -> Result<(), String> {
 
     let server = std::thread::spawn(move || -> Result<Vec<u8>, String> {
         let (mut sock, _) = listener.accept().map_err(|e| format!("accept: {e}"))?;
-        let mut buf = [0u8; 64];
-        let n = sock.read(&mut buf).map_err(|e| format!("read: {e}"))?;
-        sock.write_all(&buf[..n]).map_err(|e| format!("write: {e}"))?;
-        Ok(buf[..n].to_vec())
+        // read the COMPLETE known payload before echoing (a single read
+        // may return a partial segment)
+        let mut payload = vec![0u8; 20]; // "ZOS_TCP_PROBE_STAGE1"
+        sock.read_exact(&mut payload).map_err(|e| format!("read: {e}"))?;
+        sock.write_all(&payload).map_err(|e| format!("write: {e}"))?;
+        Ok(payload)
     });
 
     let mut cli = TcpStream::connect(addr).map_err(|e| format!("connect: {e}"))?;
@@ -85,9 +87,10 @@ fn stage3_tokio_tcp() -> Result<(), String> {
             let server = tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let (mut sock, _) = listener.accept().await?;
-                let mut buf = [0u8; 64];
-                let n = sock.read(&mut buf).await?;
-                sock.write_all(&buf[..n]).await?;
+                // read the COMPLETE known payload before echoing
+                let mut payload = vec![0u8; 22]; // "ZOS_TOKIO_PROBE_STAGE3"
+                sock.read_exact(&mut payload).await?;
+                sock.write_all(&payload).await?;
                 sock.flush().await?;
                 Ok::<_, std::io::Error>(())
             });
