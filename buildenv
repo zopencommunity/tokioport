@@ -23,8 +23,16 @@ TOKIO_VERSION="1.54.1"
 # LOP_CARGO, LOP_LLVM_BIN, and smoke-test helpers SSHBIN/PYBIN/B64BIN/
 # GTAR/ZOS_CLANG/ZOS_CLANGXX/ZOSLIB_HOME/LOP_SUPPORT_DIR).
 
-# Port directory resolved at SOURCE time (BASH_SOURCE is unreliable inside check functions)
-_PORT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Port directory, portable across /bin/sh and bash frameworks:
+# - community default branch: ZOPEN_ROOT is the buildenv directory
+# - bash: BASH_SOURCE; plain sh fallback: $0
+if [ -n "${ZOPEN_ROOT:-}" ] && [ -f "${ZOPEN_ROOT}/buildenv" ]; then
+  _PORT_DIR="${ZOPEN_ROOT}"
+elif [ -n "${BASH_SOURCE:-}" ]; then
+  _PORT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+else
+  _PORT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+fi
 
 # Site-local overrides (gitignored; never commit)
 [ -f "${_PORT_DIR}/lop-env.local" ] && . "${_PORT_DIR}/lop-env.local"
@@ -42,16 +50,26 @@ if [ -z "${ZOPEN_LOP_LIB:-}" ]; then
   unset _zrc_bin
 fi
 
-# A patched-crate source: env override, else the zopen-installed copy.
-zos_crate_src() { # $1 = zopen package name, $2 = crate name, $3 = env var
+# A patched-crate source: env override, else the installed copy.
+# $1 = zopen package name, $2 = crate name, $3 = env var.
+# Env overrides may be an installation PREFIX (normalize to its
+# share/rust-zos/<crate> crate dir) or the crate dir itself.
+zos_crate_src() {
   _zcs_d=""
   eval "_zcs_d=\"\${$3:-}\""
-  d="$_zcs_d"
-  if [ -n "$d" ] && [ -d "$d" ]; then
-    echo "$d"; return 0
+  if [ -n "$_zcs_d" ]; then
+    if [ -f "$_zcs_d/Cargo.toml" ]; then
+      echo "$_zcs_d"; return 0
+    fi
+    if [ -f "$_zcs_d/share/rust-zos/$2/Cargo.toml" ]; then
+      echo "$_zcs_d/share/rust-zos/$2"; return 0
+    fi
   fi
-  d="$(ls -dt "${ZOPEN_PKGS_ROOT:-${ZOPEN_ROOT:-/usr/local/zopen}}/usr/local/zopen/$1"/*/share/rust-zos/$2 2>/dev/null | head -1)"
-  [ -n "$d" ] && [ -d "$d" ] && { echo "$d"; return 0; }
+  _zcs_root="${ZOPEN_PKGINSTALL:-${ZOPEN_PKGS_ROOT:-/usr/local/zopen}/usr/local/zopen}"
+  _zcs_d="$(ls -dt "${_zcs_root}/$1"/*/share/rust-zos/$2 2>/dev/null | head -1)"
+  if [ -n "$_zcs_d" ] && [ -f "$_zcs_d/Cargo.toml" ]; then
+    echo "$_zcs_d"; return 0
+  fi
   return 1
 }
 if [ -f "$ZOPEN_LOP_LIB" ]; then

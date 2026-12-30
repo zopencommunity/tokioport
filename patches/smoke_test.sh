@@ -37,10 +37,10 @@ LOP_RUSTC="${LOP_RUSTC:?set LOP_RUSTC or source lop-env.local}"
 LOP_CARGO="${LOP_CARGO:?set LOP_CARGO or source lop-env.local}"
 LOP_LLVM_AR="${LOP_LLVM_AR:-${LOP_LLVM_BIN:-}/llvm-ar}"
 LOP_LLC="${LOP_LLC:-${LOP_LLVM_BIN:-}/llc}"
-LOP_WORK="tokio-smoke"
+LOP_WORK="tokio-smoke-$$"
 CC="${ZOS_CLANG:?set ZOS_CLANG or source lop-env.local}"
 CLANGXX="${ZOS_CLANGXX:?set ZOS_CLANGXX or source lop-env.local}"
-ZOSLIB_HOME="${ZOSLIB_HOME:-$(ls -dt "${ZOPEN_PKGS_ROOT:-${ZOPEN_ROOT:-/usr/local/zopen}}/usr/local/zopen/zoslib"/zoslib-*/lib 2>/dev/null | head -1 | xargs -r dirname)}"
+ZOSLIB_HOME="${ZOSLIB_HOME:-$(ls -dt "${ZOPEN_PKGINSTALL:-${ZOPEN_PKGS_ROOT:-/usr/local/zopen}/usr/local/zopen}/zoslib"/zoslib-*/lib 2>/dev/null | head -1 | xargs -r dirname)}"
 LS_SUPPORT="${LOP_SUPPORT_DIR:?set LOP_SUPPORT_DIR (lop-support shims) or source lop-env.local}"
 LOCAL_WORK="${TMPDIR:-/tmp}/tokio-smoke-$$"
 
@@ -53,16 +53,22 @@ echo "[smoke] stage 1: connectivity"
 $SSH "$LOP_HOST" "echo ok" > /tmp/smoke-null.$$ 2>&1 || fail "cannot reach LoP host $LOP_HOST"
 $SSH "$LOP_HOST" "test -x $LOP_RUSTC && test -x $LOP_CARGO" > /tmp/smoke-null.$$ 2>&1 || fail "LoP cross toolchain missing"
 
+SMOKE_CRATES=""
 echo "[smoke] stage 2: assemble + push sources"
 rm -rf "$LOCAL_WORK"; mkdir -p "$LOCAL_WORK/vendor"
 cp -r "$PORT_DIR/test/tcp_probe" "$LOCAL_WORK/probe"
 # vendored patched crates (tokio from this port's own clone; libc/mio/socket2
 # from env override or the zopen-installed share/rust-zos copies)
-zos_crate() { # $1=zopen pkg, $2=crate name, $3=env var
-  local d; eval "d=\"\${$3:-}\""
-  [ -n "$d" ] && [ -d "$d" ] && { echo "$d"; return 0; }
-  d="$(ls -dt "${ZOPEN_PKGS_ROOT:-${ZOPEN_ROOT:-/usr/local/zopen}}/usr/local/zopen/$1"/*/share/rust-zos/$2 2>/dev/null | head -1)"
-  [ -n "$d" ] && [ -d "$d" ] && echo "$d"
+zos_crate() { # $1=zopen pkg, $2=crate, $3=env var; accepts prefix or crate dir
+  _zc_d=""
+  eval "_zc_d="\${$3:-}""
+  if [ -n "$_zc_d" ]; then
+    [ -f "$_zc_d/Cargo.toml" ] && { echo "$_zc_d"; return 0; }
+    [ -f "$_zc_d/share/rust-zos/$2/Cargo.toml" ] && { echo "$_zc_d/share/rust-zos/$2"; return 0; }
+  fi
+  _zc_root="${ZOPEN_PKGINSTALL:-${ZOPEN_PKGS_ROOT:-/usr/local/zopen}/usr/local/zopen}"
+  _zc_d="$(ls -dt "${_zc_root}/$1"/*/share/rust-zos/$2 2>/dev/null | head -1)"
+  [ -n "$_zc_d" ] && [ -f "$_zc_d/Cargo.toml" ] && echo "$_zc_d"
 }
 for pair in "rustlibc:libc:RUSTLIBC_HOME" "mio:mio:MIO_HOME" "socket2:socket2:SOCKET2_HOME"; do
   name="$(echo "${pair%%:*}" | sed 's/^rustlibc$/libc/')"
@@ -70,7 +76,9 @@ for pair in "rustlibc:libc:RUSTLIBC_HOME" "mio:mio:MIO_HOME" "socket2:socket2:SO
   [ -n "$src" ] && [ -d "$src" ] || fail "vendored source missing for $name (set ${pair##*:} or install its zopen port)"
   mkdir -p "$LOCAL_WORK/vendor/$name"
   (cd "$src" && "$GTAR" cf - --exclude=.git --exclude=target .) | (cd "$LOCAL_WORK/vendor/$name" && "$GTAR" xf -)
+  SMOKE_CRATES="$SMOKE_CRATES $name"
 done
+SMOKE_CRATES="$SMOKE_CRATES libc"   # always verify the z/OS-patched libc
 # tokio itself: this port's own patched clone
 mkdir -p "$LOCAL_WORK/vendor/tokio"
 (cd "$PORT_DIR/tokio/tokio" && "$GTAR" cf - --exclude=.git --exclude=target .) | (cd "$LOCAL_WORK/vendor/tokio" && "$GTAR" xf -)
@@ -92,10 +100,17 @@ with tarfile.open(out, 'w:gz') as t:
     t.add(os.path.join(root, 'vendor'), arcname='vendor')
 print(out)
 EOF
-$B64BIN "$LOCAL_WORK/smoke-src.tgz" | $SSH_PIPE "$LOP_HOST" "base64 -d > /tmp/tokio-smoke.tgz && rm -rf ~/$LOP_WORK && mkdir -p ~/$LOP_WORK && tar xzf /tmp/tokio-smoke.tgz -C ~/$LOP_WORK" || fail "push to LoP failed"
+$B64BIN "$LOCAL_WORK/smoke-src.tgz" | $SSH_PIPE "$LOP_HOST" "rm -rf ~/$LOP_WORK && mkdir -p ~/$LOP_WORK && base64 -d > ~/$LOP_WORK/src.tgz && tar xzf ~/$LOP_WORK/src.tgz -C ~/$LOP_WORK" || fail "push to LoP failed"
 
 echo "[smoke] stage 3: cross-build on LoP (final link failure on LoP is expected)"
 $SSH "$LOP_HOST" "cd ~/$LOP_WORK && mv -f vendor probe/vendor 2>/dev/null; cd ~/$LOP_WORK/probe && export RUSTC=$LOP_RUSTC && $LOP_CARGO build --release --target s390x-ibm-zos 2>&1 | tail -3" || true
+
+# HARDENED: the || true above only tolerates the expected LoP host-link
+# failure. Verify every vendored crate produced an rlib -- a half-built
+# tree (e.g. registry libc sneaking in and failing) links a broken
+# binary that crashes at exec.
+_chk_out="$($SSH "$LOP_HOST" "cd ~/$LOP_WORK/probe && for c in $SMOKE_CRATES; do ls target/s390x-ibm-zos/release/deps/lib\$c-*.rlib >/dev/null 2>&1 || { echo REAL_BUILD_FAILURE_missing_rlib_for_\$c; exit 1; }; done; ls target/s390x-ibm-zos/release/deps/*rcgu.o >/dev/null 2>&1 || { echo REAL_BUILD_FAILURE_no_bin_rcgu; exit 1; }; echo RLIBS_OK" 2>&1)"
+echo "$_chk_out" | grep -q RLIBS_OK || { echo "[smoke] rlib check output: $_chk_out" >&2; fail "LoP build incomplete (vendored crate rlib missing -- see above)"; }
 
 echo "[smoke] stage 4: collect GOFF objects on LoP"
 $SSH "$LOP_HOST" "
@@ -152,9 +167,14 @@ void *__rust_alloc_zeroed(unsigned long size, unsigned long align) {
 }
 void *__rust_realloc(void *ptr, unsigned long s, unsigned long a, unsigned long n) {
     void *p = __rust_alloc(n, a);
-    if (p) { memcpy(p, ptr, n); free(ptr); }
+    if (p) { memcpy(p, ptr, s < n ? s : n); free(ptr); }
     return p;
 }
+/* std alloc-error markers: unit statics in Rust -> DATA symbols here
+ * (function definitions are rejected by the binder). No-ops. */
+char __rust_no_alloc_shim_is_unstable;
+char __rust_alloc_error_handler_should_panic;
+void __rust_alloc_error_handler(void) {}
 EOC
 $CC -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii -c rust_alloc_shims.c || fail "alloc shim"
 $CC -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii -Wno-macro-redefined -D_ALL_SOURCE -c "$LS_SUPPORT/zos_shims.c" || fail "zos shim"
@@ -173,7 +193,7 @@ cat out.txt
 [ "$rc" -eq 0 ] || fail "tcp_probe exit=$rc"
 "$PYBIN" -c "import sys; sys.exit(0 if b'TCP_PROBE_DONE failures=0' in open('out.txt','rb').read() else 1)" || fail "probe reported failures"
 STAGES=$("$PYBIN" -c "print(sum(1 for l in open('out.txt','rb').read().splitlines() if l.startswith(b'STAGE_') and l.endswith(b'_OK')))")
-[ "$STAGES" -ge 5 ] || fail "expected 5 OK stages, got $STAGES"
+[ "$STAGES" -ge 6 ] || fail "expected 6 OK stages, got $STAGES"
 
 echo "SMOKE_TOTAL=1 ok"
 exit 0

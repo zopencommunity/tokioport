@@ -120,3 +120,28 @@ index 8e2f28f..1c649ef 100644
  #[cfg(any(
      target_os = "espidf",
      target_os = "fuchsia",
+diff --git a/tokio/src/signal/unix.rs b/tokio/src/signal/unix.rs
+index d605086..cbe4a8d 100644
+--- a/tokio/src/signal/unix.rs
++++ b/tokio/src/signal/unix.rs
+@@ -283,6 +283,20 @@ fn signal_enable(signal: SignalKind, handle: &Handle) -> io::Result<()> {
+     siginfo
+         .init
+         .get_or_init(|| {
++            #[cfg(target_os = "zos")]
++            if signal == libc::SIGCHLD {
++                // z/OS LE does not reliably deliver SIGCHLD to the signal
++                // driver (observed: first child reaps, subsequent children
++                // hang in wait()). Poll for SIGCHLD instead: a daemon thread
++                // ticks action() every 10ms once a SIGCHLD listener
++                // registers. Spurious ticks are harmless -- the process
++                // driver reaps non-blockingly (try_wait).
++                let g = globals;
++                std::thread::spawn(move || loop {
++                    std::thread::sleep(std::time::Duration::from_millis(10));
++                    action(g, libc::SIGCHLD);
++                });
++            }
+             unsafe { signal_hook_registry::register(signal, move || action(globals, signal)) }
+                 .map(|_| ())
+                 .map_err(|e| e.raw_os_error())
