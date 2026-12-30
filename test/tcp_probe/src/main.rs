@@ -10,6 +10,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::time::Duration;
 
 fn stage1_std_tcp() -> Result<(), String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
@@ -165,13 +166,38 @@ fn stage4_tokio_concurrent() -> Result<(), String> {
         })
 }
 
+
+fn stage6_process() -> Result<(), String> {
+    println!("  stage6: tokio::process...");
+    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("rt: {e}"))?;
+    rt.block_on(async {
+        // output capture
+        let out = tokio::time::timeout(Duration::from_secs(10), tokio::process::Command::new("/bin/sh")
+            .arg("-c").arg("echo PROC_STAGE6").output()).await
+            .map_err(|_| "output() timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() || !String::from_utf8_lossy(&out.stdout).contains("PROC_STAGE6") {
+            return Err("process output bad".to_string());
+        }
+        // spawn + wait
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c").arg("exit 0").stdout(std::process::Stdio::null())
+            .spawn().map_err(|e| e.to_string())?;
+        tokio::time::timeout(Duration::from_secs(10), child.wait()).await
+            .map_err(|_| "wait() timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
 fn main() {
-    let stages: [(&str, fn() -> Result<(), String>); 5] = [
+    let stages: [(&str, fn() -> Result<(), String>); 6] = [
         ("tokio_basic", stage0_tokio_basic),
         ("std_tcp", stage1_std_tcp),
         ("std_udp", stage2_std_udp),
         ("tokio_tcp", stage3_tokio_tcp),
         ("tokio_concurrent", stage4_tokio_concurrent),
+        ("tokio_process", stage6_process),
     ];
     let mut failed = 0;
     for (i, (name, f)) in stages.iter().enumerate() {
